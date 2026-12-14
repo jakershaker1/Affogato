@@ -1,5 +1,8 @@
 #include "usb_input.h"
 
+#include "input_binding.h"
+
+#include <coreinit/time.h>
 #include <nsyshid/hid.h>
 #include <nsyskbd/nsyskbd.h>
 #include <wups/function_patching.h>
@@ -47,6 +50,13 @@ volatile KDBAttachCallback gAppDetachCb     = nullptr;
 volatile KDBKeyCallback    gAppKeyCb        = nullptr;
 volatile uint32_t          gAppOwnsKbd      = 0;
 volatile uint32_t          gPluginKbdReady  = 0;
+
+// Live capture state (used inside Aroma Config Menu)
+volatile uint32_t          gCaptureMode                 = 0;
+volatile int32_t           gCaptureWheelAccum           = 0;
+uint32_t                   gCaptureBaseKeys[8]          = {};
+uint32_t                   gCaptureBaseMouse            = 0;
+OSTime                     gPostCaptureQuietUntilTicks  = 0;
 
 void ClearAllKeys() {
     for (int i = 0; i < 8; ++i) {
@@ -96,6 +106,9 @@ void OnMouseRead(uint32_t handle, int32_t error, uint8_t *buffer,
             }
             if (wheel != 0) {
                 __atomic_add_fetch(&gMouseAccumWheel, wheel, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&gCaptureMode, __ATOMIC_ACQUIRE) != 0u) {
+                    __atomic_add_fetch(&gCaptureWheelAccum, wheel, __ATOMIC_RELAXED);
+                }
             }
         }
         if (slot->readLen > 0 && __atomic_load_n(&gUsbActive, __ATOMIC_ACQUIRE)) {
@@ -427,4 +440,89 @@ void UsbInput_Poll(UsbInputSnapshot &out) {
     for (int i = 0; i < 8; ++i) {
         out.keyDownBits[i] = __atomic_load_n(&gKeyDownBits[i], __ATOMIC_ACQUIRE);
     }
+}
+
+void UsbInput_EnterConfigMenu() {
+    if (__atomic_load_n(&gUsbActive, __ATOMIC_ACQUIRE) == 0u) {
+        UsbInput_Start();
+    }
+}
+
+void UsbInput_ExitConfigMenu() {
+    UsbInput_SetCaptureMode(false);
+}
+
+void UsbInput_SetCaptureMode(bool enabled) {
+    if (enabled) {
+        for (int i = 0; i < 8; ++i) {
+            gCaptureBaseKeys[i] = __atomic_load_n(&gKeyDownBits[i], __ATOMIC_ACQUIRE);
+        }
+        gCaptureBaseMouse = __atomic_load_n(&gMouseButtonMask, __ATOMIC_ACQUIRE);
+        __atomic_exchange_n(&gCaptureWheelAccum, 0, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gCaptureMode, 1u, __ATOMIC_RELEASE);
+    } else {
+        const uint32_t wasCapture = __atomic_exchange_n(&gCaptureMode, 0u, __ATOMIC_ACQ_REL);
+        __atomic_exchange_n(&gCaptureWheelAccum, 0, __ATOMIC_ACQ_REL);
+        if (wasCapture != 0u) {
+            gPostCaptureQuietUntilTicks = OSGetSystemTime() + OSMillisecondsToTicks(250);
+        }
+    }
+}
+
+bool UsbInput_IsCaptureMode() {
+    return __atomic_load_n(&gCaptureMode, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool UsbInput_InPostCaptureQuietWindow() {
+    if (gPostCaptureQuietUntilTicks == 0) {
+        return false;
+    }
+    if (OSGetSystemTime() < gPostCaptureQuietUntilTicks) {
+        return true;
+    }
+    gPostCaptureQuietUntilTicks = 0;
+    return false;
+}
+
+bool UsbInput_TryCaptureNext(uint16_t &outBinding) {
+    if (__atomic_load_n(&gCaptureMode, __ATOMIC_ACQUIRE) == 0u) {
+        return false;
+    }
+
+    const uint32_t curMouse = __atomic_load_n(&gMouseButtonMask, __ATOMIC_ACQUIRE);
+    gCaptureBaseMouse &= curMouse;
+    const uint32_t newMouse = curMouse & ~gCaptureBaseMouse;
+    for (uint8_t bit = 0; bit < 8u; ++bit) {
+        if (newMouse & (1u << bit)) {
+            outBinding = MakeMouseBtnBind(bit);
+            return true;
+        }
+    }
+
+    uint32_t curKeys[8];
+    for (int i = 0; i < 8; ++i) {
+        curKeys[i] = __atomic_load_n(&gKeyDownBits[i], __ATOMIC_ACQUIRE);
+        gCaptureBaseKeys[i] &= curKeys[i];
+    }
+
+    for (uint16_t code = 0x04u; code <= 0xE7u; ++code) {
+        const uint32_t word = code >> 5;
+        const uint32_t bit  = 1u << (code & 31u);
+        if ((curKeys[word] & ~gCaptureBaseKeys[word]) & bit) {
+            outBinding = MakeKeyBind(static_cast<uint8_t>(code));
+            return true;
+        }
+    }
+
+    const int32_t wheel = __atomic_exchange_n(&gCaptureWheelAccum, 0, __ATOMIC_ACQ_REL);
+    if (wheel > 0) {
+        outBinding = BIND_MOUSE_WHEEL_UP;
+        return true;
+    }
+    if (wheel < 0) {
+        outBinding = BIND_MOUSE_WHEEL_DOWN;
+        return true;
+    }
+
+    return false;
 }

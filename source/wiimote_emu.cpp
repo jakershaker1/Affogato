@@ -1,6 +1,7 @@
 #include "wiimote_emu.h"
 
 #include "config.h"
+#include "input_binding.h"
 #include "usb_input.h"
 
 #include <coreinit/time.h>
@@ -48,16 +49,45 @@ float               gPrevPosY                    = 0.0f;
 uint32_t            gPrevHold                    = 0;
 uint32_t            gCurrentHold                 = 0;
 int8_t              gCurrentPosValid             = 0;
+bool                gPointerWakeByKey            = false;
+OSTime              gLastUpdateTicks             = 0;
 OSTime              gLastPointerActivityTicks    = 0;
 OSTime              gWheelUpUntilTicks           = 0;
 OSTime              gWheelDownUntilTicks         = 0;
 
-inline bool IsHidKeyDown(const UsbInputSnapshot &snap, uint8_t hidCode) {
-    return (snap.keyDownBits[hidCode >> 5] & (1u << (hidCode & 31u))) != 0u;
-}
+float               gShakePhase                  = 0.0f;
+float               gAccX                        = 0.0f;
+float               gAccY                        = 0.0f;
+float               gAccZ                        = -1.0f;
+float               gAccMagnitude                = 1.0f;
+float               gAccVariation                = 0.0f;
 
 inline float ClampFloat(float v, float lo, float hi) {
     return std::max(lo, std::min(v, hi));
+}
+
+bool IsBindingActive(const UsbInputSnapshot &snap, InputBinding bind,
+                     bool wheelUpActive, bool wheelDownActive) {
+    if (bind == BIND_NONE) {
+        return false;
+    }
+    const uint16_t type = GetBindType(bind);
+    const uint8_t  code = GetBindCode(bind);
+    if (type == BIND_TYPE_KEY) {
+        return (snap.keyDownBits[code >> 5] & (1u << (code & 31u))) != 0u;
+    }
+    if (type == BIND_TYPE_MOUSE_BTN) {
+        return (snap.mouseButtons & (1u << (code & 0x07u))) != 0u;
+    }
+    if (type == BIND_TYPE_MOUSE_WHEEL) {
+        if (code == 0u) {
+            return wheelUpActive;
+        }
+        if (code == 1u) {
+            return wheelDownActive;
+        }
+    }
+    return false;
 }
 
 void NotifyDisconnect(int ch) {
@@ -141,20 +171,75 @@ void UpdateVirtualState(const PluginConfig &cfg) {
     UsbInput_Poll(snap);
 
     const OSTime now = OSGetSystemTime();
+    float dt = 1.0f / 60.0f;
+    if (gLastUpdateTicks != 0 && now > gLastUpdateTicks) {
+        const float rawDt = static_cast<float>(OSTicksToMicroseconds(now - gLastUpdateTicks)) / 1000000.0f;
+        dt                = ClampFloat(rawDt, 0.0f, 0.05f);
+    }
+    gLastUpdateTicks = now;
 
-    if (snap.dx != 0 || snap.dy != 0) {
-        const float stepX = static_cast<float>(cfg.mouseSensitivity) * 0.0005f;
-        const float stepY = stepX * (16.0f / 9.0f);
-        gPosX             = ClampFloat(gPosX + static_cast<float>(snap.dx) * stepX, -1.0f, 1.0f);
-        gPosY             = ClampFloat(gPosY + static_cast<float>(snap.dy) * stepY, -1.0f, 1.0f);
+    if (UsbInput_IsCaptureMode() || UsbInput_InPostCaptureQuietWindow()) {
+        gWheelUpUntilTicks   = 0;
+        gWheelDownUntilTicks = 0;
+        gCurrentHold         = 0;
+        gShakePhase          = 0.0f;
+        gAccX                = 0.0f;
+        gAccY                = 0.0f;
+        gAccZ                = -1.0f;
+        gAccMagnitude        = 1.0f;
+        gAccVariation        = 0.0f;
+        return;
+    }
+
+    if (snap.wheel > 0) {
+        gWheelUpUntilTicks = now + OSMillisecondsToTicks(cfg.wheelPulseMs);
+    } else if (snap.wheel < 0) {
+        gWheelDownUntilTicks = now + OSMillisecondsToTicks(cfg.wheelPulseMs);
+    }
+
+    const bool wheelUpActive   = (gWheelUpUntilTicks > now);
+    const bool wheelDownActive = (gWheelDownUntilTicks > now);
+
+    // Mouse pointer movement
+    if (cfg.mousePointerEnabled && (snap.dx != 0 || snap.dy != 0)) {
+        const float stepX = static_cast<float>(cfg.mouseSensX) * 0.0005f *
+                            (cfg.invertMouseX ? -1.0f : 1.0f);
+        const float stepY = static_cast<float>(cfg.mouseSensY) * 0.0005f * (16.0f / 9.0f) *
+                            (cfg.invertMouseY ? -1.0f : 1.0f);
+        gPosX                     = ClampFloat(gPosX + static_cast<float>(snap.dx) * stepX, -1.0f, 1.0f);
+        gPosY                     = ClampFloat(gPosY + static_cast<float>(snap.dy) * stepY, -1.0f, 1.0f);
         gLastPointerActivityTicks = now;
+        gPointerWakeByKey         = false;
+    }
+
+    // Keyboard pointer movement
+    const float kx = (IsBindingActive(snap, cfg.ptrRightBind, wheelUpActive, wheelDownActive) ? 1.0f : 0.0f) -
+                     (IsBindingActive(snap, cfg.ptrLeftBind, wheelUpActive, wheelDownActive) ? 1.0f : 0.0f);
+    const float ky = (IsBindingActive(snap, cfg.ptrDownBind, wheelUpActive, wheelDownActive) ? 1.0f : 0.0f) -
+                     (IsBindingActive(snap, cfg.ptrUpBind, wheelUpActive, wheelDownActive) ? 1.0f : 0.0f);
+    if (kx != 0.0f || ky != 0.0f) {
+        const float speedX        = static_cast<float>(cfg.keyPtrSpeed) * 0.2f * dt;
+        const float speedY        = speedX * (16.0f / 9.0f);
+        gPosX                     = ClampFloat(gPosX + kx * speedX, -1.0f, 1.0f);
+        gPosY                     = ClampFloat(gPosY + ky * speedY, -1.0f, 1.0f);
+        gLastPointerActivityTicks = now;
+        gPointerWakeByKey         = true;
+    }
+
+    // Center cursor hotkey
+    if (IsBindingActive(snap, cfg.centerCursorBind, wheelUpActive, wheelDownActive)) {
+        gPosX                     = 0.0f;
+        gPosY                     = 0.0f;
+        gLastPointerActivityTicks = now;
+        gPointerWakeByKey         = true;
     }
 
     if (snap.mouseButtons != 0u) {
         gLastPointerActivityTicks = now;
     }
 
-    if (snap.mouseAttached) {
+    const bool hasPointerSource = (cfg.mousePointerEnabled && snap.mouseAttached) || gPointerWakeByKey;
+    if (hasPointerSource) {
         if (gLastPointerActivityTicks == 0) {
             gLastPointerActivityTicks = now;
         }
@@ -168,96 +253,47 @@ void UpdateVirtualState(const PluginConfig &cfg) {
         gCurrentPosValid = 0;
     }
 
-    if (snap.wheel > 0) {
-        gWheelUpUntilTicks = now + OSMillisecondsToTicks(50);
-    } else if (snap.wheel < 0) {
-        gWheelDownUntilTicks = now + OSMillisecondsToTicks(50);
-    }
-
+    // Button mappings (primary + secondary + wheel actions)
     uint32_t hold = 0;
-
-    // Mouse buttons (HID Boot Protocol bitmask)
-    const bool leftClick  = (snap.mouseButtons & 0x01u) != 0u;
-    const bool rightClick = (snap.mouseButtons & 0x02u) != 0u;
-    if (cfg.swapMouseButtons) {
-        if (leftClick) {
-            hold |= WPAD_BUTTON_B;
-        }
-        if (rightClick) {
-            hold |= WPAD_BUTTON_A;
-        }
-    } else {
-        if (leftClick) {
-            hold |= WPAD_BUTTON_A;
-        }
-        if (rightClick) {
-            hold |= WPAD_BUTTON_B;
+    for (int i = 0; i < WIIMOTE_BTN_COUNT; ++i) {
+        const auto idx = static_cast<WiimoteButtonIdx>(i);
+        if (IsBindingActive(snap, cfg.primaryBind[i], wheelUpActive, wheelDownActive) ||
+            IsBindingActive(snap, cfg.secondaryBind[i], wheelUpActive, wheelDownActive)) {
+            hold |= WiimoteBtnIdxToWpadBit(idx, cfg.sidewaysDpad);
         }
     }
-    if (snap.mouseButtons & 0x04u) {
-        hold |= WPAD_BUTTON_HOME;
-    }
-    if (snap.mouseButtons & 0x08u) {
-        hold |= WPAD_BUTTON_MINUS;
-    }
-    if (snap.mouseButtons & 0x10u) {
-        hold |= WPAD_BUTTON_PLUS;
-    }
 
-    // Mouse wheel pulse
-    if (gWheelUpUntilTicks > now) {
-        hold |= (cfg.scrollMode == 1) ? WPAD_BUTTON_MINUS : WPAD_BUTTON_UP;
+    if (wheelUpActive) {
+        hold |= WiimoteActionToWpadBit(cfg.wheelUpAction, cfg.sidewaysDpad);
     }
-    if (gWheelDownUntilTicks > now) {
-        hold |= (cfg.scrollMode == 1) ? WPAD_BUTTON_PLUS : WPAD_BUTTON_DOWN;
-    }
-
-    // Keyboard: D-Pad (Arrow keys + WASD)
-    if (IsHidKeyDown(snap, 0x52) || IsHidKeyDown(snap, 0x1A)) { // Up / W
-        hold |= WPAD_BUTTON_UP;
-    }
-    if (IsHidKeyDown(snap, 0x51) || IsHidKeyDown(snap, 0x16)) { // Down / S
-        hold |= WPAD_BUTTON_DOWN;
-    }
-    if (IsHidKeyDown(snap, 0x50) || IsHidKeyDown(snap, 0x04)) { // Left / A
-        hold |= WPAD_BUTTON_LEFT;
-    }
-    if (IsHidKeyDown(snap, 0x4F) || IsHidKeyDown(snap, 0x07)) { // Right / D
-        hold |= WPAD_BUTTON_RIGHT;
-    }
-
-    // A / Confirm: Enter, Numpad Enter, Space
-    if (IsHidKeyDown(snap, 0x28) || IsHidKeyDown(snap, 0x58) || IsHidKeyDown(snap, 0x2C)) {
-        hold |= WPAD_BUTTON_A;
-    }
-    // B / Back: Backspace, Escape
-    if (IsHidKeyDown(snap, 0x2A) || IsHidKeyDown(snap, 0x29)) {
-        hold |= WPAD_BUTTON_B;
-    }
-    // HOME: Home key, Left/Right GUI (Win), F1
-    if (IsHidKeyDown(snap, 0x4A) || IsHidKeyDown(snap, 0xE3) ||
-        IsHidKeyDown(snap, 0xE7) || IsHidKeyDown(snap, 0x3A)) {
-        hold |= WPAD_BUTTON_HOME;
-    }
-    // + / Next Page: =/+, Numpad +, Page Down, E
-    if (IsHidKeyDown(snap, 0x2E) || IsHidKeyDown(snap, 0x57) ||
-        IsHidKeyDown(snap, 0x4E) || IsHidKeyDown(snap, 0x08)) {
-        hold |= WPAD_BUTTON_PLUS;
-    }
-    // - / Prev Page: -/_, Numpad -, Page Up, Q
-    if (IsHidKeyDown(snap, 0x2D) || IsHidKeyDown(snap, 0x56) ||
-        IsHidKeyDown(snap, 0x4B) || IsHidKeyDown(snap, 0x14)) {
-        hold |= WPAD_BUTTON_MINUS;
-    }
-    // 1 / 2 buttons
-    if (IsHidKeyDown(snap, 0x1E) || IsHidKeyDown(snap, 0x59)) {
-        hold |= WPAD_BUTTON_1;
-    }
-    if (IsHidKeyDown(snap, 0x1F) || IsHidKeyDown(snap, 0x5A)) {
-        hold |= WPAD_BUTTON_2;
+    if (wheelDownActive) {
+        hold |= WiimoteActionToWpadBit(cfg.wheelDownAction, cfg.sidewaysDpad);
     }
 
     gCurrentHold = hold;
+
+    // Wiimote shake emulation
+    if (IsBindingActive(snap, cfg.shakeBind, wheelUpActive, wheelDownActive)) {
+        gShakePhase += dt * 36.0f;
+        const float nx = std::sin(gShakePhase) * 2.2f;
+        const float ny = std::cos(gShakePhase) * 1.4f;
+        const float nz = -1.0f + std::sin(gShakePhase * 1.5f) * 1.6f;
+        const float dx = nx - gAccX;
+        const float dy = ny - gAccY;
+        const float dz = nz - gAccZ;
+        gAccX          = nx;
+        gAccY          = ny;
+        gAccZ          = nz;
+        gAccMagnitude  = std::sqrt(nx * nx + ny * ny + nz * nz);
+        gAccVariation  = std::sqrt(dx * dx + dy * dy + dz * dz);
+    } else {
+        gShakePhase   = 0.0f;
+        gAccX         = 0.0f;
+        gAccY         = 0.0f;
+        gAccZ         = -1.0f;
+        gAccMagnitude = 1.0f;
+        gAccVariation = 0.0f;
+    }
 }
 
 uint32_t FillVirtualKpadStatus(int ch, KPADStatus *data, uint32_t size, KPADError *error) {
@@ -279,11 +315,11 @@ uint32_t FillVirtualKpadStatus(int ch, KPADStatus *data, uint32_t size, KPADErro
     st.release = ~gCurrentHold & gPrevHold;
     gPrevHold  = gCurrentHold;
 
-    st.acc.x        = 0.0f;
-    st.acc.y        = 0.0f;
-    st.acc.z        = -1.0f;
-    st.accMagnitude = 1.0f;
-    st.accVariation = 0.0f;
+    st.acc.x        = gAccX;
+    st.acc.y        = gAccY;
+    st.acc.z        = gAccZ;
+    st.accMagnitude = gAccMagnitude;
+    st.accVariation = gAccVariation;
 
     st.pos.x            = gPosX;
     st.pos.y            = gPosY;
@@ -327,9 +363,9 @@ void FillVirtualWpadStatus(int ch, WPADStatus *status) {
 
     std::memset(status, 0, sizeof(*status));
     status->buttons       = static_cast<uint16_t>(gCurrentHold & 0xFFFFu);
-    status->acc.x         = 0;
-    status->acc.y         = 0;
-    status->acc.z         = -100;
+    status->acc.x         = static_cast<int16_t>(gAccX * 100.0f);
+    status->acc.y         = static_cast<int16_t>(gAccY * 100.0f);
+    status->acc.z         = static_cast<int16_t>(gAccZ * 100.0f);
     status->extensionType = WPAD_EXT_CORE;
     status->error         = WPAD_ERROR_NONE;
 
@@ -593,9 +629,17 @@ void WiimoteEmu_SetActive(bool active) {
         gPrevHold                 = 0;
         gCurrentHold              = 0;
         gCurrentPosValid          = 0;
+        gPointerWakeByKey         = false;
         gWheelUpUntilTicks        = 0;
         gWheelDownUntilTicks      = 0;
+        gLastUpdateTicks          = 0;
         gLastPointerActivityTicks = 0;
+        gShakePhase               = 0.0f;
+        gAccX                     = 0.0f;
+        gAccY                     = 0.0f;
+        gAccZ                     = -1.0f;
+        gAccMagnitude             = 1.0f;
+        gAccVariation             = 0.0f;
     }
 }
 
@@ -615,9 +659,17 @@ void WiimoteEmu_OnAppStart() {
     gPrevHold                 = 0;
     gCurrentHold              = 0;
     gCurrentPosValid          = 0;
+    gPointerWakeByKey         = false;
+    gLastUpdateTicks          = 0;
     gLastPointerActivityTicks = 0;
     gWheelUpUntilTicks        = 0;
     gWheelDownUntilTicks      = 0;
+    gShakePhase               = 0.0f;
+    gAccX                     = 0.0f;
+    gAccY                     = 0.0f;
+    gAccZ                     = -1.0f;
+    gAccMagnitude             = 1.0f;
+    gAccVariation             = 0.0f;
 }
 
 void WiimoteEmu_OnAppEnd() {
@@ -633,4 +685,10 @@ void WiimoteEmu_ResetButtons() {
     gCurrentHold         = 0;
     gWheelUpUntilTicks   = 0;
     gWheelDownUntilTicks = 0;
+    gShakePhase          = 0.0f;
+    gAccX                = 0.0f;
+    gAccY                = 0.0f;
+    gAccZ                = -1.0f;
+    gAccMagnitude        = 1.0f;
+    gAccVariation        = 0.0f;
 }

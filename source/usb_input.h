@@ -18,3 +18,11 @@ void UsbInput_OnAppEnd();
 void UsbInput_ResetTransientState();
 bool UsbInput_HasDevice();
 void UsbInput_Poll(UsbInputSnapshot &out);
+
+// Live binding capture & config-menu support
+void UsbInput_EnterConfigMenu();
+void UsbInput_ExitConfigMenu();
+void UsbInput_SetCaptureMode(bool enabled);
+bool UsbInput_IsCaptureMode();
+bool UsbInput_InPostCaptureQuietWindow();
+bool UsbInput_TryCaptureNext(uint16_t &outBinding);
